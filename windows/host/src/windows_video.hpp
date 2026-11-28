@@ -77,6 +77,34 @@ int run_desktop_capture_benchmark(std::chrono::seconds duration);
 
 int run_desktop_encode_benchmark(std::chrono::seconds duration);
 
+// Selects which H.264 encoder pipeline an encode attempt must build. The
+// session entry point walks this list in order and falls back whenever an
+// encoder path fails with EncoderFailure, so a broken hardware MFT can never
+// take down the Android stream permanently.
+enum class EncoderMode {
+    // AMD AMF low-latency AVC (the verified 120 Hz AMD path).
+    amf_gpu,
+    // Media Foundation hardware MFT fed with D3D11 NV12 surfaces.
+    gpu,
+    // Media Foundation hardware MFT fed with system-memory NV12 frames.
+    hardware_memory,
+    // Microsoft software H.264 MFT fed with system-memory NV12 frames.
+    software,
+};
+
+// Runs one complete encode session with a single encoder mode. Used directly
+// by benchmarks and tests, and by run_desktop_encode_session through the
+// hardware-to-software fallback wrapper.
+int run_desktop_encode_attempt(
+    std::chrono::seconds duration,
+    const DesktopStreamCallbacks& callbacks,
+    std::uint16_t output_width,
+    std::uint16_t output_height,
+    std::uint16_t frame_rate,
+    std::string_view capture_display_device,
+    EncoderMode mode,
+    float cursor_size_scale = 1.0F);
+
 int run_desktop_encode_session(
     std::chrono::seconds duration,
     const DesktopStreamCallbacks& callbacks,

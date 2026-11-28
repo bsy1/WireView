@@ -33,6 +33,8 @@
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -42,7 +44,9 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace wireview::host {
@@ -1387,6 +1391,55 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// A failure reported by one encoder backend. Only this exception type is
+// considered recoverable by the fallback wrapper; programming and transport
+// errors keep propagating unchanged so a broken stream is never masked by a
+// silent encoder switch.
+[[nodiscard]] const char* encoder_mode_name(EncoderMode mode) noexcept {
+    switch (mode) {
+        case EncoderMode::amf_gpu:
+            return "AMD AMF GPU H.264";
+        case EncoderMode::gpu:
+            return "Media Foundation hardware H.264 (GPU memory)";
+        case EncoderMode::hardware_memory:
+            return "Media Foundation hardware H.264 (system memory)";
+        case EncoderMode::software:
+            return "Microsoft software H.264";
+    }
+    return "unknown H.264 encoder";
+}
+
+// Walks the encoder preference list, rebuilding the complete encode session
+// for the next backend whenever the current one reports an EncoderFailure.
+// Rebuilding rather than patching a live pipeline guarantees the receiver
+// sees a fresh SPS/PPS and IDR from a clean encoder state.
+template <typename Attempt>
+auto with_encoder_fallback(Attempt&& attempt, bool prefer_amf = false)
+    -> std::invoke_result_t<Attempt&, EncoderMode> {
+    const std::array<EncoderMode, 3> sequence = prefer_amf
+        ? std::array<EncoderMode, 3>{
+              EncoderMode::amf_gpu, EncoderMode::gpu, EncoderMode::software}
+        : std::array<EncoderMode, 3>{
+              EncoderMode::gpu, EncoderMode::hardware_memory, EncoderMode::software};
+    for (std::size_t index = 0; index < sequence.size(); ++index) {
+        try {
+            return std::invoke(attempt, sequence[index]);
+        } catch (const EncoderFailure& failure) {
+            if (index + 1U == sequence.size()) {
+                throw;
+            }
+            const EncoderMode next = sequence[index + 1U];
+            std::cout << "Encoder fallback: " << encoder_mode_name(sequence[index])
+                      << " failed (" << failure.what() << "); retrying with "
+                      << encoder_mode_name(next) << '\n';
+            if (next == EncoderMode::software) {
+                std::cout << "已回退到软件 H.264 编码器\n";
+            }
+        }
+    }
+    throw std::logic_error("encoder fallback sequence exhausted without a result");
+}
+
 class GpuNv12Converter {
 public:
     struct ConvertedFrame {
@@ -1632,7 +1685,47 @@ private:
     return converted;
 }
 
-[[nodiscard]] ComPtr<IMFActivate> find_hardware_encoder(const LUID& adapter_luid) {
+[[nodiscard]] ComPtr<IMFActivate> find_software_encoder() {
+    const MFT_REGISTER_TYPE_INFO input_type{MFMediaType_Video, MFVideoFormat_NV12};
+    const MFT_REGISTER_TYPE_INFO output_type{MFMediaType_Video, MFVideoFormat_H264};
+    ComPtr<IMFAttributes> attributes;
+    check_hresult(
+        MFCreateAttributes(&attributes, 1),
+        "MFCreateAttributes(software MFT enumeration)");
+    IMFActivate** activations = nullptr;
+    UINT32 count = 0;
+    check_hresult(
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            &input_type,
+            &output_type,
+            attributes.Get(),
+            &activations,
+            &count),
+        "MFTEnum2(software H.264 encoder)");
+    if (count == 0 || activations == nullptr) {
+        CoTaskMemFree(activations);
+        throw EncoderFailure("no software H.264 encoder is registered on this system");
+    }
+
+    ComPtr<IMFActivate> selected;
+    selected.Attach(activations[0]);
+    for (UINT32 index = 1; index < count; ++index) {
+        activations[index]->Release();
+    }
+    CoTaskMemFree(activations);
+    return selected;
+}
+
+// prefer_software skips the hardware search entirely: the software fallback
+// must be deterministic even on machines that do expose a hardware encoder.
+[[nodiscard]] ComPtr<IMFActivate> find_hardware_encoder(
+    const LUID& adapter_luid,
+    bool prefer_software = false) {
+    if (prefer_software) {
+        return find_software_encoder();
+    }
     ComPtr<IMFAttributes> attributes;
     check_hresult(MFCreateAttributes(&attributes, 1), "MFCreateAttributes(MFT enumeration)");
     check_hresult(
@@ -1646,19 +1739,21 @@ private:
     const MFT_REGISTER_TYPE_INFO output_type{MFMediaType_Video, MFVideoFormat_H264};
     IMFActivate** activations = nullptr;
     UINT32 count = 0;
-    check_hresult(
-        MFTEnum2(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            &input_type,
-            &output_type,
-            attributes.Get(),
-            &activations,
-            &count),
-        "MFTEnum2(H.264 hardware encoder for adapter)");
-    if (count == 0 || activations == nullptr) {
+    const HRESULT enumerate_result = MFTEnum2(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        &input_type,
+        &output_type,
+        attributes.Get(),
+        &activations,
+        &count);
+    if (FAILED(enumerate_result) || count == 0 || activations == nullptr) {
         CoTaskMemFree(activations);
-        throw std::runtime_error("no H.264 hardware encoder matched the desktop adapter");
+        throw EncoderFailure(
+            "no H.264 hardware encoder matched the desktop adapter" +
+            std::string(FAILED(enumerate_result)
+                ? " (" + hresult_text(enumerate_result) + ")"
+                : ""));
     }
 
     ComPtr<IMFActivate> selected;
@@ -1914,25 +2009,301 @@ private:
 
 class HardwareAvcEncoder {
 public:
+    using Output = AvcEncodedFrame;
+
+    // Compatibility constructor: "prefer AMF" keeps the historical meaning of
+    // the boolean. Without a D3D11 device the only valid path is the software
+    // encoder, which is what the memory-input benchmarks and tests build.
     HardwareAvcEncoder(
         IMFActivate* activation,
         ID3D11Device* device,
         UINT32 width,
         UINT32 height,
         UINT32 frame_rate,
-        bool use_amf = false)
-        : activation_(activation),
+        bool prefer_amf)
+        : HardwareAvcEncoder(
+              activation,
+              device,
+              width,
+              height,
+              frame_rate,
+              prefer_amf
+                  ? (device != nullptr ? EncoderMode::amf_gpu : EncoderMode::software)
+                  : EncoderMode::gpu) {
+    }
+
+    HardwareAvcEncoder(
+        IMFActivate* activation,
+        ID3D11Device* device,
+        UINT32 width,
+        UINT32 height,
+        UINT32 frame_rate,
+        EncoderMode mode)
+        : mode_(mode),
           width_(width),
           height_(height),
           frame_rate_(frame_rate),
           bit_rate_(kBitRate * frame_rate / 60U) {
-        if (use_amf) {
+        if (mode_ == EncoderMode::amf_gpu) {
+            if (device == nullptr) {
+                throw EncoderFailure("AMD AMF requires a D3D11 device");
+            }
             amf_ = std::make_unique<AmfAvcEncoder>(device, width, height, frame_rate);
             asynchronous_ = true;
             direct3d_aware_ = true;
             low_latency_enabled_ = true;
             return;
         }
+        software_ = mode_ == EncoderMode::software;
+        gpu_input_ = mode_ == EncoderMode::gpu;
+        if (gpu_input_ && device == nullptr) {
+            throw EncoderFailure("GPU-memory encoder mode requires a D3D11 device");
+        }
+        if (software_) {
+            initialize_software_transform(activation);
+        } else {
+            initialize_hardware_transform(activation, device);
+        }
+        configure_encoder();
+        if (software_) {
+            // The Microsoft software MFT exposes no low-latency control, but a
+            // successful software session must still be reported as working.
+            low_latency_enabled_ = true;
+            std::cout << "Software H.264 encoder: system-memory NV12 | synchronous polling\n";
+        }
+    }
+
+    ~HardwareAvcEncoder() {
+        if (transform_) {
+            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        if (activation_) {
+            activation_->ShutdownObject();
+        }
+    }
+
+    HardwareAvcEncoder(const HardwareAvcEncoder&) = delete;
+    HardwareAvcEncoder& operator=(const HardwareAvcEncoder&) = delete;
+
+    void start() {
+        if (amf_) {
+            return;
+        }
+        check_hresult(
+            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0),
+            "MFT_MESSAGE_NOTIFY_BEGIN_STREAMING");
+        check_hresult(
+            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0),
+            "MFT_MESSAGE_NOTIFY_START_OF_STREAM");
+        started_ = true;
+    }
+
+    void submit(
+        ID3D11Texture2D* texture,
+        LONGLONG timestamp,
+        LONGLONG duration,
+        amf::AMFSurfaceObserver* release_observer) {
+        if (amf_) {
+            amf_->submit(texture, timestamp, duration, release_observer);
+            return;
+        }
+        if (gpu_input_) {
+            submit_gpu_texture(texture, timestamp, duration);
+            return;
+        }
+        // Software and hardware-with-system-memory paths read the NV12 surface
+        // back to the CPU. Once the pixels live in a system-memory sample the
+        // GPU surface can be reused immediately, even while the encoder still
+        // holds one or two frames internally.
+        ComPtr<IMFMediaBuffer> buffer = download_nv12(texture);
+        submit_buffer(buffer.Get(), timestamp, duration);
+        if (release_observer != nullptr) {
+            release_observer->OnSurfaceDataRelease(nullptr);
+        }
+    }
+
+    void submit_buffer(IMFMediaBuffer* buffer, LONGLONG timestamp, LONGLONG duration) {
+        if (amf_) {
+            throw std::logic_error("submit_buffer is only supported by Media Foundation encoders");
+        }
+        ComPtr<IMFSample> sample;
+        check_hresult(MFCreateSample(&sample), "MFCreateSample(input)");
+        check_hresult(sample->AddBuffer(buffer), "IMFSample::AddBuffer(input)");
+        check_hresult(sample->SetSampleTime(timestamp), "IMFSample::SetSampleTime(input)");
+        check_hresult(sample->SetSampleDuration(duration),
+                      "IMFSample::SetSampleDuration(input)");
+        submit_sample(sample.Get());
+    }
+
+    void force_keyframe() {
+        if (amf_) {
+            amf_->force_keyframe();
+            return;
+        }
+        // The keyframe request is best-effort: the Microsoft software encoder
+        // may not expose CODECAPI_AVEncVideoForceKeyFrame, and dropping the
+        // whole stream over a recovery hint would be worse than waiting for the
+        // next GOP. Hardware encoders keep their historical strict behaviour.
+        if (codec_api_) {
+            VARIANT value{};
+            value.vt = VT_UI4;
+            value.ulVal = 1U;
+            if (SUCCEEDED(codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value))) {
+                return;
+            }
+        }
+        if (set_codec_bool(
+                codec_api_.Get(),
+                CODECAPI_AVEncVideoForceKeyFrame,
+                true,
+                "forceRecoveryKeyframe")) {
+            return;
+        }
+        if (software_) {
+            std::cout << "Software H.264 encoder rejected the forced keyframe request; "
+                         "recovery will wait for the next GOP\n";
+            return;
+        }
+        throw std::runtime_error("hardware encoder rejected forced recovery keyframe");
+    }
+
+    void wait_for_event(DWORD timeout_millis) {
+        if (amf_) {
+            amf_->wait_for_event(timeout_millis);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    [[nodiscard]] MediaEventType next_event() {
+        if (amf_) {
+            return amf_->next_event();
+        }
+        if (software_) {
+            // A synchronous MFT has no event generator. Synthesise the same
+            // event sequence the asynchronous path produces so the encode loop
+            // stays identical for every backend.
+            if (!ready_outputs_.empty()) {
+                return METransformHaveOutput;
+            }
+            if (software_drain_complete_) {
+                software_drain_complete_ = false;
+                return METransformDrainComplete;
+            }
+            if (draining_) {
+                return MEUnknown;
+            }
+            return METransformNeedInput;
+        }
+        ComPtr<IMFMediaEvent> event;
+        const HRESULT result = events_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
+        if (result == MF_E_NO_EVENTS_AVAILABLE) {
+            return MEUnknown;
+        }
+        check_hresult(result, "IMFMediaEventGenerator::GetEvent");
+        HRESULT event_status = S_OK;
+        check_hresult(event->GetStatus(&event_status), "IMFMediaEvent::GetStatus");
+        check_hresult(event_status, "hardware encoder event");
+        MediaEventType type = MEUnknown;
+        check_hresult(event->GetType(&type), "IMFMediaEvent::GetType");
+        return type;
+    }
+
+    // Returns the next encoded frame, or nullopt when the encoder needs another
+    // input or must finish an asynchronous output-format renegotiation first.
+    [[nodiscard]] std::optional<Output> take_output() {
+        if (amf_) {
+            return amf_->take_output();
+        }
+        if (software_) {
+            if (ready_outputs_.empty()) {
+                return std::nullopt;
+            }
+            Output output = std::move(ready_outputs_.front());
+            ready_outputs_.pop_front();
+            return output;
+        }
+        if (output_retry_pending_) {
+            // Second half of the Intel QSV workaround: retry ProcessOutput in a
+            // later output poll. If the driver still fails (0x8000FFFF), the
+            // EncoderFailure below rebuilds the session on a software encoder.
+            output_retry_pending_ = false;
+            const PollOutcome outcome = poll_output_once();
+            if (outcome.kind == OutputPoll::produced) {
+                return outcome.output;
+            }
+            if (outcome.kind == OutputPoll::need_more_input) {
+                return std::nullopt;
+            }
+            throw EncoderFailure(
+                "hardware encoder requested another output-format change after renegotiation");
+        }
+        const PollOutcome outcome = poll_output_once();
+        if (outcome.kind == OutputPoll::produced) {
+            return outcome.output;
+        }
+        if (outcome.kind == OutputPoll::need_more_input) {
+            return std::nullopt;
+        }
+        // Intel QSV returns 0x8000FFFF when ProcessOutput is retried inside the
+        // same call that observed MF_E_TRANSFORM_STREAM_CHANGE. Only the
+        // renegotiation happens here; the retry is deferred to the next output
+        // poll, matching the Firefox WMF encoder workaround.
+        output_retry_pending_ = true;
+        std::cout << "Hardware encoder output format changed: deferring ProcessOutput retry "
+                     "to the next output poll (Intel QSV 0x8000FFFF workaround)\n";
+        return std::nullopt;
+    }
+
+    [[nodiscard]] bool output_retry_pending() const noexcept {
+        return output_retry_pending_;
+    }
+
+    void drain() {
+        if (amf_) {
+            amf_->drain();
+            return;
+        }
+        if (!started_ || draining_) {
+            return;
+        }
+        check_hresult(
+            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0),
+            "MFT_MESSAGE_NOTIFY_END_OF_STREAM");
+        check_hresult(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0),
+                      "MFT_MESSAGE_COMMAND_DRAIN");
+        draining_ = true;
+        if (software_) {
+            pump_software_output();
+            software_drain_complete_ = true;
+        }
+    }
+
+    [[nodiscard]] bool direct3d_aware() const noexcept {
+        return direct3d_aware_;
+    }
+
+    [[nodiscard]] bool low_latency_enabled() const noexcept {
+        return low_latency_enabled_;
+    }
+
+private:
+    enum class OutputPoll {
+        produced,
+        stream_change,
+        need_more_input,
+    };
+
+    struct PollOutcome {
+        OutputPoll kind{OutputPoll::need_more_input};
+        Output output{};
+    };
+
+    void initialize_hardware_transform(IMFActivate* activation, ID3D11Device* device) {
+        if (activation == nullptr) {
+            throw EncoderFailure("no hardware H.264 encoder activation was provided");
+        }
+        activation_ = activation;
         check_hresult(
             activation_->ActivateObject(IID_PPV_ARGS(&transform_)),
             "IMFActivate::ActivateObject(H.264 encoder)");
@@ -1943,28 +2314,61 @@ public:
         asynchronous_ = MFGetAttributeUINT32(
             transform_attributes.Get(), MF_TRANSFORM_ASYNC, FALSE) != FALSE;
         if (!asynchronous_) {
-            throw std::runtime_error("selected hardware encoder is not asynchronous");
+            throw EncoderFailure("selected hardware encoder is not asynchronous");
         }
         check_hresult(
             transform_attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE),
             "SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK)");
 
-        UINT reset_token = 0;
-        check_hresult(
-            MFCreateDXGIDeviceManager(&reset_token, &device_manager_),
-            "MFCreateDXGIDeviceManager");
-        check_hresult(device_manager_->ResetDevice(device, reset_token),
-                      "IMFDXGIDeviceManager::ResetDevice");
-        if (MFGetAttributeUINT32(
-                transform_attributes.Get(), MF_SA_D3D11_AWARE, FALSE) != FALSE) {
+        if (gpu_input_) {
+            UINT reset_token = 0;
             check_hresult(
-                transform_->ProcessMessage(
-                    MFT_MESSAGE_SET_D3D_MANAGER,
-                    reinterpret_cast<ULONG_PTR>(device_manager_.Get())),
-                "IMFTransform::ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER)");
-            direct3d_aware_ = true;
+                MFCreateDXGIDeviceManager(&reset_token, &device_manager_),
+                "MFCreateDXGIDeviceManager");
+            check_hresult(device_manager_->ResetDevice(device, reset_token),
+                          "IMFDXGIDeviceManager::ResetDevice");
+            if (MFGetAttributeUINT32(
+                    transform_attributes.Get(), MF_SA_D3D11_AWARE, FALSE) != FALSE) {
+                check_hresult(
+                    transform_->ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        reinterpret_cast<ULONG_PTR>(device_manager_.Get())),
+                    "IMFTransform::ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER)");
+                direct3d_aware_ = true;
+            }
         }
+        check_hresult(transform_.As(&events_),
+                      "IMFTransform::QueryInterface(IMFMediaEventGenerator)");
+    }
 
+    void initialize_software_transform(IMFActivate* activation) {
+        if (activation != nullptr) {
+            activation_ = activation;
+            check_hresult(
+                activation_->ActivateObject(IID_PPV_ARGS(&transform_)),
+                "IMFActivate::ActivateObject(software H.264 encoder)");
+        } else {
+            check_hresult(
+                CoCreateInstance(
+                    CLSID_MSH264EncoderMFT,
+                    nullptr,
+                    CLSCTX_INPROC_SERVER,
+                    IID_PPV_ARGS(&transform_)),
+                "CoCreateInstance(CLSID_MSH264EncoderMFT)");
+        }
+        ComPtr<IMFAttributes> transform_attributes;
+        if (SUCCEEDED(transform_->GetAttributes(&transform_attributes))) {
+            if (MFGetAttributeUINT32(
+                    transform_attributes.Get(), MF_TRANSFORM_ASYNC, FALSE) != FALSE) {
+                // The polling path below only supports synchronous MFTs, and
+                // the Microsoft software H.264 encoder is always synchronous.
+                throw EncoderFailure(
+                    "software H.264 encoder unexpectedly reported asynchronous mode");
+            }
+        }
+    }
+
+    void configure_encoder() {
         check_hresult(transform_.As(&codec_api_), "IMFTransform::QueryInterface(ICodecAPI)");
         std::cout << "Encoder controls:\n";
         low_latency_enabled_ = set_codec_bool(
@@ -1990,7 +2394,7 @@ public:
         set_codec_uint32(
             codec_api_.Get(), CODECAPI_AVEncVideoMaxNumRefFrame, 1, "referenceFrames1");
 
-        auto output_type = make_video_type(MFVideoFormat_H264, width, height, frame_rate_);
+        auto output_type = make_video_type(MFVideoFormat_H264, width_, height_, frame_rate_);
         check_hresult(output_type->SetUINT32(MF_MT_AVG_BITRATE, bit_rate_),
                       "SetUINT32(MF_MT_AVG_BITRATE)");
         check_hresult(
@@ -2000,7 +2404,7 @@ public:
                       "IMFTransform::SetOutputType(H.264)");
         log_h264_media_type("Encoder initial output type", output_type.Get());
 
-        auto input_type = make_video_type(MFVideoFormat_NV12, width, height, frame_rate_);
+        auto input_type = make_video_type(MFVideoFormat_NV12, width_, height_, frame_rate_);
         check_hresult(input_type->SetUINT32(
                           MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235),
                       "SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE)");
@@ -2010,36 +2414,37 @@ public:
                       "IMFTransform::SetInputType(NV12)");
         check_hresult(transform_->GetOutputStreamInfo(0, &output_info_),
                       "IMFTransform::GetOutputStreamInfo");
-        check_hresult(transform_.As(&events_),
-                      "IMFTransform::QueryInterface(IMFMediaEventGenerator)");
+
+        if (software_) {
+            ComPtr<IMFMediaType> current_type;
+            if (SUCCEEDED(transform_->GetOutputCurrentType(0, &current_type))) {
+                UINT32 header_size = 0U;
+                if (SUCCEEDED(current_type->GetBlobSize(
+                        MF_MT_MPEG_SEQUENCE_HEADER, &header_size)) &&
+                    header_size > 0U) {
+                    std::vector<std::uint8_t> header(header_size);
+                    UINT32 written = 0U;
+                    if (SUCCEEDED(current_type->GetBlob(
+                            MF_MT_MPEG_SEQUENCE_HEADER,
+                            header.data(),
+                            header_size,
+                            &written))) {
+                        header.resize(written);
+                        sequence_header_ = std::move(header);
+                    }
+                }
+            }
+            if (sequence_header_.empty()) {
+                std::cout << "Software H.264 encoder did not publish a sequence header; "
+                             "SPS/PPS must arrive inside the first IDR sample\n";
+            }
+        }
     }
 
-    ~HardwareAvcEncoder() {
-        if (transform_) {
-            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-        }
-        if (activation_) {
-            activation_->ShutdownObject();
-        }
-    }
-
-    void start() {
-        if (amf_) { return; }
-        check_hresult(
-            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0),
-            "MFT_MESSAGE_NOTIFY_BEGIN_STREAMING");
-        check_hresult(
-            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0),
-            "MFT_MESSAGE_NOTIFY_START_OF_STREAM");
-        started_ = true;
-    }
-
-    void submit(ID3D11Texture2D* texture, LONGLONG timestamp, LONGLONG duration,
-        amf::AMFSurfaceObserver* release_observer) {
-        if (amf_) {
-            amf_->submit(texture, timestamp, duration, release_observer);
-            return;
-        }
+    void submit_gpu_texture(
+        ID3D11Texture2D* texture,
+        LONGLONG timestamp,
+        LONGLONG duration) {
         ComPtr<IMFMediaBuffer> buffer;
         check_hresult(
             MFCreateDXGISurfaceBuffer(
@@ -2051,99 +2456,123 @@ public:
         check_hresult(sample->SetSampleTime(timestamp), "IMFSample::SetSampleTime(input)");
         check_hresult(sample->SetSampleDuration(duration),
                       "IMFSample::SetSampleDuration(input)");
+        submit_sample(sample.Get());
+    }
+
+    void submit_sample(IMFSample* sample) {
         if (!first_input_submitted_) {
             set_codec_bool(
                 codec_api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, true, "forceFirstKeyframe");
             first_input_submitted_ = true;
         }
-        check_hresult(transform_->ProcessInput(0, sample.Get(), 0),
+        check_hresult(transform_->ProcessInput(0, sample, 0),
                       "IMFTransform::ProcessInput");
-    }
-
-    void force_keyframe() {
-        if (amf_) { amf_->force_keyframe(); return; }
-        // A decoder that discarded any inter frame must not continue from its
-        // old reference picture. Request an IDR on the encoder thread before
-        // submitting the next source frame, then let the receiver resume only
-        // after that clean point arrives.
-        if (!set_codec_bool(
-                codec_api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, true, "forceRecoveryKeyframe")) {
-            throw std::runtime_error("hardware encoder rejected forced recovery keyframe");
+        if (software_) {
+            pump_software_output();
         }
     }
 
-    void wait_for_event(DWORD timeout_millis) {
-        if (amf_) {
-            amf_->wait_for_event(timeout_millis);
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // Copies the GPU NV12 surface into a cached staging texture, maps it, and
+    // returns a tightly packed system-memory NV12 buffer for the encoder.
+    [[nodiscard]] ComPtr<IMFMediaBuffer> download_nv12(ID3D11Texture2D* texture) {
+        D3D11_TEXTURE2D_DESC description{};
+        texture->GetDesc(&description);
+        ensure_staging_texture(texture, description);
+        ComPtr<ID3D11DeviceContext> context;
+        staging_device_->GetImmediateContext(&context);
+        context->CopyResource(staging_texture_.Get(), texture);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        check_hresult(
+            context->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped),
+            "ID3D11DeviceContext::Map(NV12 readback)");
+        const std::size_t width = description.Width;
+        const std::size_t height = description.Height;
+        const std::size_t luma_bytes = width * height;
+        const std::size_t total_bytes = luma_bytes + (width * height) / 2U;
+        ComPtr<IMFMediaBuffer> buffer;
+        check_hresult(
+            MFCreateMemoryBuffer(static_cast<DWORD>(total_bytes), &buffer),
+            "MFCreateMemoryBuffer(NV12 readback)");
+        BYTE* destination = nullptr;
+        check_hresult(
+            buffer->Lock(&destination, nullptr, nullptr),
+            "IMFMediaBuffer::Lock(NV12 readback)");
+        const auto* source = static_cast<const std::uint8_t*>(mapped.pData);
+        for (std::size_t row = 0; row < height; ++row) {
+            std::memcpy(
+                destination + row * width,
+                source + row * mapped.RowPitch,
+                width);
         }
+        const auto* chroma = source + static_cast<std::size_t>(mapped.RowPitch) * height;
+        for (std::size_t row = 0; row < height / 2U; ++row) {
+            std::memcpy(
+                destination + luma_bytes + row * width,
+                chroma + row * mapped.RowPitch,
+                width);
+        }
+        context->Unmap(staging_texture_.Get(), 0);
+        buffer->SetCurrentLength(static_cast<DWORD>(total_bytes));
+        return buffer;
     }
 
-    [[nodiscard]] MediaEventType next_event() {
-        if (amf_) { return amf_->next_event(); }
-        ComPtr<IMFMediaEvent> event;
-        const HRESULT result = events_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
-        if (result == MF_E_NO_EVENTS_AVAILABLE) {
-            return MEUnknown;
+    void ensure_staging_texture(
+        ID3D11Texture2D* texture,
+        const D3D11_TEXTURE2D_DESC& description) {
+        if (staging_texture_ != nullptr &&
+            staging_width_ == description.Width &&
+            staging_height_ == description.Height) {
+            return;
         }
-        check_hresult(result, "IMFMediaEventGenerator::GetEvent");
-        HRESULT event_status = S_OK;
-        check_hresult(event->GetStatus(&event_status), "IMFMediaEvent::GetStatus");
-        check_hresult(event_status, "hardware encoder event");
-        MediaEventType type = MEUnknown;
-        check_hresult(event->GetType(&type), "IMFMediaEvent::GetType");
-        return type;
+        D3D11_TEXTURE2D_DESC staging_description{};
+        staging_description.Width = description.Width;
+        staging_description.Height = description.Height;
+        staging_description.MipLevels = 1;
+        staging_description.ArraySize = 1;
+        staging_description.Format = DXGI_FORMAT_NV12;
+        staging_description.SampleDesc.Count = 1;
+        staging_description.Usage = D3D11_USAGE_STAGING;
+        staging_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Device> device;
+        texture->GetDevice(&device);
+        check_hresult(
+            device->CreateTexture2D(
+                &staging_description, nullptr, &staging_texture_),
+            "ID3D11Device::CreateTexture2D(NV12 readback)");
+        staging_device_ = std::move(device);
+        staging_width_ = description.Width;
+        staging_height_ = description.Height;
     }
 
-    using Output = AvcEncodedFrame;
+    [[nodiscard]] PollOutcome poll_output_once() {
+        ComPtr<IMFSample> allocated_sample;
+        const bool transform_provides_sample =
+            (output_info_.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+                                     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0U;
+        if (!transform_provides_sample) {
+            check_hresult(MFCreateSample(&allocated_sample), "MFCreateSample(output)");
+            const std::uint64_t native_size =
+                static_cast<std::uint64_t>(width_) * static_cast<std::uint64_t>(height_) * 2U;
+            const DWORD buffer_size = static_cast<DWORD>(std::min<std::uint64_t>(
+                std::max<std::uint64_t>(output_info_.cbSize, native_size),
+                std::numeric_limits<DWORD>::max()));
+            ComPtr<IMFMediaBuffer> buffer;
+            check_hresult(MFCreateMemoryBuffer(buffer_size, &buffer),
+                          "MFCreateMemoryBuffer(output)");
+            check_hresult(allocated_sample->AddBuffer(buffer.Get()),
+                          "IMFSample::AddBuffer(output)");
+        }
 
-    [[nodiscard]] Output take_output() {
-        if (amf_) { return amf_->take_output(); }
-        for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
-            ComPtr<IMFSample> allocated_sample;
-            const bool transform_provides_sample =
-                (output_info_.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
-                                         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0U;
-            if (!transform_provides_sample) {
-                check_hresult(MFCreateSample(&allocated_sample), "MFCreateSample(output)");
-                const std::uint64_t native_size =
-                    static_cast<std::uint64_t>(width_) * static_cast<std::uint64_t>(height_) * 2U;
-                const DWORD buffer_size = static_cast<DWORD>(std::min<std::uint64_t>(
-                    std::max<std::uint64_t>(output_info_.cbSize, native_size),
-                    std::numeric_limits<DWORD>::max()));
-                ComPtr<IMFMediaBuffer> buffer;
-                check_hresult(MFCreateMemoryBuffer(buffer_size, &buffer),
-                              "MFCreateMemoryBuffer(output)");
-                check_hresult(allocated_sample->AddBuffer(buffer.Get()),
-                              "IMFSample::AddBuffer(output)");
-            }
-
-            MFT_OUTPUT_DATA_BUFFER output_data{};
-            output_data.dwStreamID = 0;
-            output_data.pSample = allocated_sample.Get();
-            DWORD status = 0;
-            const HRESULT result = transform_->ProcessOutput(0, 1, &output_data, &status);
-            if (output_data.pEvents != nullptr) {
-                output_data.pEvents->Release();
-            }
-            if (result == MF_E_TRANSFORM_STREAM_CHANGE) {
-                std::cout << "IMFTransform::ProcessOutput requested output-format change"
-                          << " | status=" << hresult_text(static_cast<HRESULT>(status)) << '\n';
-                if ((status & MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS) != 0U) {
-                    throw std::runtime_error(
-                        "hardware encoder created a new output stream, which WireView does not support");
-                }
-                renegotiate_output_type();
-                continue;
-            }
-            if (FAILED(result) && attempt > 0U) {
-                throw std::runtime_error(
-                    "IMFTransform::ProcessOutput failed after output-format renegotiation: " +
-                    hresult_text(result));
-            }
-            check_hresult(result, "IMFTransform::ProcessOutput");
-
+        MFT_OUTPUT_DATA_BUFFER output_data{};
+        output_data.dwStreamID = 0;
+        output_data.pSample = allocated_sample.Get();
+        DWORD status = 0;
+        const HRESULT result = transform_->ProcessOutput(0, 1, &output_data, &status);
+        if (output_data.pEvents != nullptr) {
+            output_data.pEvents->Release();
+            output_data.pEvents = nullptr;
+        }
+        if (SUCCEEDED(result)) {
             ComPtr<IMFSample> sample;
             if (output_data.pSample == allocated_sample.Get()) {
                 sample = allocated_sample;
@@ -2151,56 +2580,92 @@ public:
                 sample.Attach(output_data.pSample);
             }
             if (!sample) {
-                throw std::runtime_error("hardware encoder returned no output sample");
+                throw EncoderFailure("H.264 encoder returned no output sample");
             }
-
-            Output output;
-            if (FAILED(sample->GetSampleTime(&output.timestamp))) {
-                output.timestamp = -1;
-            }
-            output.keyframe = MFGetAttributeUINT32(
-                sample.Get(), MFSampleExtension_CleanPoint, FALSE) != FALSE;
-
-            ComPtr<IMFMediaBuffer> contiguous;
-            check_hresult(sample->ConvertToContiguousBuffer(&contiguous),
-                          "IMFSample::ConvertToContiguousBuffer");
-            BYTE* data = nullptr;
-            DWORD capacity = 0;
-            DWORD current_length = 0;
-            check_hresult(contiguous->Lock(&data, &capacity, &current_length),
-                          "IMFMediaBuffer::Lock(output)");
-            output.annex_b = current_length >= 4U && data[0] == 0U && data[1] == 0U &&
-                             ((data[2] == 1U) || (data[2] == 0U && data[3] == 1U));
-            output.bytes.assign(data, data + current_length);
-            check_hresult(contiguous->Unlock(), "IMFMediaBuffer::Unlock(output)");
-            return output;
+            return PollOutcome{
+                .kind = OutputPoll::produced,
+                .output = parse_output_sample(sample.Get()),
+            };
         }
-        throw std::runtime_error(
-            "hardware encoder repeated its output-format change after renegotiation");
+        if (result == MF_E_TRANSFORM_STREAM_CHANGE) {
+            std::cout << "IMFTransform::ProcessOutput requested output-format change"
+                      << " | status=" << hresult_text(static_cast<HRESULT>(status)) << '\n';
+            if ((status & MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS) != 0U) {
+                throw EncoderFailure(
+                    "H.264 encoder created a new output stream, which WireView does not support");
+            }
+            renegotiate_output_type();
+            return PollOutcome{.kind = OutputPoll::stream_change, .output = {}};
+        }
+        if (result == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            return PollOutcome{.kind = OutputPoll::need_more_input, .output = {}};
+        }
+        // Includes the Intel QSV 0x8000FFFF (E_UNEXPECTED) failure: report it as
+        // a recoverable encoder failure so the session can rebuild itself with
+        // the software H.264 encoder instead of killing the Android stream.
+        throw EncoderFailure(
+            std::string("IMFTransform::ProcessOutput failed: ") + hresult_text(result));
     }
 
-    void drain() {
-        if (amf_) { amf_->drain(); return; }
-        if (!started_ || draining_) {
+    [[nodiscard]] Output parse_output_sample(IMFSample* sample) {
+        Output output;
+        if (FAILED(sample->GetSampleTime(&output.timestamp))) {
+            output.timestamp = -1;
+        }
+        ComPtr<IMFMediaBuffer> contiguous;
+        check_hresult(sample->ConvertToContiguousBuffer(&contiguous),
+                      "IMFSample::ConvertToContiguousBuffer");
+        BYTE* data = nullptr;
+        DWORD capacity = 0;
+        DWORD current_length = 0;
+        check_hresult(contiguous->Lock(&data, &capacity, &current_length),
+                      "IMFMediaBuffer::Lock(output)");
+        output.annex_b = current_length >= 4U && data[0] == 0U && data[1] == 0U &&
+                         ((data[2] == 1U) || (data[2] == 0U && data[3] == 1U));
+        if (current_length > 0U) {
+            output.bytes.assign(data, data + current_length);
+        }
+        check_hresult(contiguous->Unlock(), "IMFMediaBuffer::Unlock(output)");
+        output.keyframe =
+            MFGetAttributeUINT32(sample, MFSampleExtension_CleanPoint, FALSE) != FALSE;
+        if (!output.keyframe && output.annex_b) {
+            // The Microsoft software MFT does not always tag IDR samples with
+            // MFSampleExtension_CleanPoint, so fall back to the NAL unit type.
+            output.keyframe = annex_b_contains_nal(output.bytes, 5U);
+        }
+        return output;
+    }
+
+    void pump_software_output() {
+        for (;;) {
+            const PollOutcome outcome = poll_output_once();
+            if (outcome.kind == OutputPoll::produced) {
+                Output output = outcome.output;
+                prepend_sequence_header(output);
+                ready_outputs_.push_back(std::move(output));
+                continue;
+            }
+            if (outcome.kind == OutputPoll::need_more_input) {
+                return;
+            }
+            if (++software_stream_changes_ > 4U) {
+                throw EncoderFailure(
+                    "software H.264 encoder repeatedly changed its output format");
+            }
+        }
+    }
+
+    void prepend_sequence_header(Output& output) {
+        if (!output.keyframe || sequence_header_.empty()) {
             return;
         }
-        check_hresult(
-            transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0),
-            "MFT_MESSAGE_NOTIFY_END_OF_STREAM");
-        check_hresult(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0),
-                      "MFT_MESSAGE_COMMAND_DRAIN");
-        draining_ = true;
+        if (annex_b_contains_nal(output.bytes, 7U)) {
+            return;
+        }
+        output.bytes.insert(
+            output.bytes.begin(), sequence_header_.begin(), sequence_header_.end());
     }
 
-    [[nodiscard]] bool direct3d_aware() const noexcept {
-        return direct3d_aware_;
-    }
-
-    [[nodiscard]] bool low_latency_enabled() const noexcept {
-        return low_latency_enabled_;
-    }
-
-private:
     void renegotiate_output_type() {
         ComPtr<IMFMediaType> output_type;
         check_hresult(transform_->GetOutputAvailableType(0, 0, &output_type),
@@ -2209,18 +2674,40 @@ private:
         check_hresult(output_type->GetGUID(MF_MT_SUBTYPE, &subtype),
                       "IMFMediaType::GetGUID(MF_MT_SUBTYPE after stream change)");
         if (subtype != MFVideoFormat_H264) {
-            throw std::runtime_error(
-                "hardware encoder changed to a non-H.264 output type, which WireView does not support");
+            throw EncoderFailure(
+                "H.264 encoder changed to a non-H.264 output type, which WireView does not support");
         }
         check_hresult(transform_->SetOutputType(0, output_type.Get(), 0),
                       "IMFTransform::SetOutputType(H.264 stream change)");
         check_hresult(transform_->GetOutputStreamInfo(0, &output_info_),
                       "IMFTransform::GetOutputStreamInfo(after stream change)");
-        std::cout << "Hardware encoder requested an H.264 output-format change; renegotiated output type"
+        std::cout << "H.264 encoder output format change renegotiated"
                   << " | streamFlags=" << hresult_text(static_cast<HRESULT>(output_info_.dwFlags))
                   << " | bufferBytes=" << output_info_.cbSize
                   << " | alignment=" << output_info_.cbAlignment << '\n';
         log_h264_media_type("Encoder renegotiated output type", output_type.Get());
+    }
+
+    [[nodiscard]] static bool annex_b_contains_nal(
+        const std::vector<std::uint8_t>& bytes,
+        std::uint8_t nal_type) {
+        for (std::size_t index = 0; index + 3U < bytes.size(); ++index) {
+            if (bytes[index] != 0U || bytes[index + 1U] != 0U) {
+                continue;
+            }
+            std::size_t header = bytes.size();
+            if (bytes[index + 2U] == 1U) {
+                header = index + 3U;
+            } else if (bytes[index + 2U] == 0U &&
+                       index + 3U < bytes.size() &&
+                       bytes[index + 3U] == 1U) {
+                header = index + 4U;
+            }
+            if (header < bytes.size() && (bytes[header] & 0x1FU) == nal_type) {
+                return true;
+            }
+        }
+        return false;
     }
 
     std::unique_ptr<AmfAvcEncoder> amf_;
@@ -2229,34 +2716,50 @@ private:
     ComPtr<ICodecAPI> codec_api_;
     ComPtr<IMFDXGIDeviceManager> device_manager_;
     ComPtr<IMFMediaEventGenerator> events_;
+    ComPtr<ID3D11Texture2D> staging_texture_;
+    ComPtr<ID3D11Device> staging_device_;
+    std::vector<std::uint8_t> sequence_header_;
+    std::deque<Output> ready_outputs_;
     MFT_OUTPUT_STREAM_INFO output_info_{};
+    EncoderMode mode_{EncoderMode::gpu};
     UINT32 width_{};
     UINT32 height_{};
     UINT32 frame_rate_{};
     UINT32 bit_rate_{};
+    UINT staging_width_{};
+    UINT staging_height_{};
+    unsigned software_stream_changes_{};
+    bool software_{false};
+    bool gpu_input_{false};
     bool asynchronous_{false};
     bool direct3d_aware_{false};
     bool low_latency_enabled_{false};
     bool first_input_submitted_{false};
     bool started_{false};
     bool draining_{false};
+    bool output_retry_pending_{false};
+    bool software_drain_complete_{false};
 };
 
 }  // namespace
 
-int run_desktop_encode_session(
+int run_desktop_encode_attempt(
     std::chrono::seconds duration,
     const DesktopStreamCallbacks& callbacks,
     std::uint16_t requested_output_width,
     std::uint16_t requested_output_height,
     std::uint16_t frame_rate,
     std::string_view capture_display_device,
+    EncoderMode mode,
     float cursor_size_scale) {
     if (duration <= std::chrono::seconds::zero()) {
         throw std::invalid_argument("encode duration must be positive");
     }
     if (frame_rate != 60U && frame_rate != 120U) {
         throw std::invalid_argument("desktop encoder frame rate must be 60 or 120");
+    }
+    if (mode == EncoderMode::amf_gpu && frame_rate != 120U) {
+        throw EncoderFailure("AMD AMF is only enabled for 120 FPS sessions");
     }
 
     ComApartment apartment;
@@ -2267,7 +2770,11 @@ int run_desktop_encode_session(
             << std::chrono::duration<double, std::milli>(Clock::now() - startup_begin).count() << '\n';
     };
     auto target = std::make_unique<CaptureTarget>(find_capture_target(capture_display_device));
-    const bool use_amf = frame_rate == 120U && target->adapter_description.VendorId == 0x1002U;
+    if (mode == EncoderMode::amf_gpu &&
+        target->adapter_description.VendorId != 0x1002U) {
+        throw EncoderFailure("AMD AMF requires an AMD capture adapter");
+    }
+    const bool use_amf = mode == EncoderMode::amf_gpu;
     auto d3d = std::make_unique<D3DDevice>(create_video_device(target->adapter.Get()));
     auto frames = std::make_unique<DesktopFrameSource>(
         target->output.Get(),
@@ -2335,13 +2842,19 @@ int run_desktop_encode_session(
     const LUID capture_adapter_luid = target->adapter_description.AdapterLuid;
 
     ComPtr<IMFActivate> activation;
-    if (!use_amf) {
-        activation = find_hardware_encoder(target->adapter_description.AdapterLuid);
+    if (mode != EncoderMode::amf_gpu) {
+        activation = find_hardware_encoder(
+            target->adapter_description.AdapterLuid,
+            mode == EncoderMode::software);
     }
     const RECT& desktop_bounds = target->output_description.DesktopCoordinates;
     std::cout << "Encoding " << utf8(target->output_description.DeviceName)
               << " at " << output_width << 'x' << output_height << '@'
-              << frame_rate << " with " << (use_amf ? "AMD AMF H.264" : activation_name(activation.Get())) << '\n'
+              << frame_rate << " with " << (use_amf
+                  ? "AMD AMF H.264"
+                  : (mode == EncoderMode::software
+                      ? "Microsoft software H.264"
+                      : activation_name(activation.Get()))) << '\n'
               << "Capture target: rect=" << desktop_bounds.left << ',' << desktop_bounds.top
               << '-' << desktop_bounds.right << ',' << desktop_bounds.bottom
               << " | primary=" << (target->primary ? "yes" : "no") << '\n'
@@ -2355,8 +2868,16 @@ int run_desktop_encode_session(
                   ? "DXGI desktop duplication"
                   : "DXGI with Windows system-cursor fallback") << '\n';
     auto encoder = std::make_unique<HardwareAvcEncoder>(
-        activation.Get(), d3d->device.Get(), output_width, output_height, frame_rate, use_amf);
-    std::cout << "Encoder path: asynchronous=yes | d3d11Aware="
+        activation.Get(), d3d->device.Get(), output_width, output_height, frame_rate, mode);
+    std::cout << "Encoder path: hardwareAsynchronous="
+              << (!use_amf && mode != EncoderMode::software ? "yes" : "no")
+              << " | input="
+              << (mode == EncoderMode::gpu ? "GPU memory"
+                  : (mode == EncoderMode::software ? "system memory (software)"
+                                                   : (mode == EncoderMode::hardware_memory
+                                                          ? "system memory (hardware MFT)"
+                                                          : "AMF GPU")))
+              << " | d3d11Aware="
               << (encoder->direct3d_aware() ? "yes" : "no")
               << " | lowLatencySet="
               << (encoder->low_latency_enabled() ? "yes" : "no") << '\n';
@@ -2423,12 +2944,61 @@ int run_desktop_encode_session(
     }
     std::int64_t probe_shift_us{};
     std::uint64_t probe_frame = std::numeric_limits<std::uint64_t>::max();
+    const auto handle_output = [&](std::optional<HardwareAvcEncoder::Output> output) {
+        if (!output) {
+            return;
+        }
+        ++encoded;
+        total_bytes += output->bytes.size();
+        keyframes += output->keyframe ? 1U : 0U;
+        annex_b_outputs += output->annex_b ? 1U : 0U;
+        const auto output_at = Clock::now();
+        DesktopFrameTiming timing;
+        const auto input = submitted_at.find(output->timestamp);
+        if (input != submitted_at.end()) {
+            timing = input->second.timing;
+            const double latency_ms = std::chrono::duration<double, std::milli>(
+                Clock::now() - input->second.submitted_at).count();
+            total_latency_ms += latency_ms;
+            maximum_latency_ms = std::max(maximum_latency_ms, latency_ms);
+            if (encoded == 1U) {
+                first_frame_latency_ms = latency_ms;
+            }
+            // Only the GPU-memory hardware path keeps the NV12 surface alive
+            // until the encoded frame arrives. Memory and software paths have
+            // already returned their converter slot after the CPU readback.
+            if (mode == EncoderMode::gpu) { converter->release_slot(input->second.converter_slot); }
+            submitted_at.erase(input);
+        }
+        timing.output_us = micros(output_at);
+        timing.empty_polls = empty_polls;
+        timing.poll_wait_us = poll_wait_us;
+        timing.pace_wait_us = pace_wait_us;
+        empty_polls = 0;
+        poll_wait_us = 0;
+        pace_wait_us = 0;
+        if (callbacks.on_frame) {
+            const std::uint64_t timestamp_micros = output->timestamp >= 0
+                ? stream_timestamp_base + static_cast<std::uint64_t>(output->timestamp / 10)
+                : stream_timestamp_base;
+            callbacks.on_frame(
+                output->bytes, output->keyframe, timestamp_micros, timing);
+        }
+    };
     while (!drained) {
         if (pending_probe && probe_phase && *static_cast<const volatile LONG*>(probe_phase.get()) == 2) {
             deadline = std::min(deadline, Clock::now());
         }
         const MediaEventType event = encoder->next_event();
         if (event == MEUnknown) {
+            // The deferred stream-change retry only runs when the driver has no
+            // event pending. If it needs more input first, METransformNeedInput
+            // below delivers a fresh frame before the retry, which is what the
+            // Firefox WMF encoder workaround relies on.
+            if (encoder->output_retry_pending()) {
+                handle_output(encoder->take_output());
+                continue;
+            }
             if (draining && Clock::now() > drain_deadline) {
                 throw std::runtime_error("hardware encoder drain timed out");
             }
@@ -2573,13 +3143,14 @@ int run_desktop_encode_session(
                             replacement->format(),
                             frame_rate);
                         ComPtr<IMFActivate> replacement_activation;
-                        if (!use_amf) {
+                        if (mode != EncoderMode::amf_gpu) {
                             replacement_activation = find_hardware_encoder(
-                                refreshed_target->adapter_description.AdapterLuid);
+                                refreshed_target->adapter_description.AdapterLuid,
+                                mode == EncoderMode::software);
                         }
                         auto replacement_encoder = std::make_unique<HardwareAvcEncoder>(
                             replacement_activation.Get(), refreshed_d3d->device.Get(),
-                            replacement_width, replacement_height, frame_rate, use_amf);
+                            replacement_width, replacement_height, frame_rate, mode);
                         replacement_encoder->start();
 
                         target = std::move(refreshed_target);
@@ -2667,40 +3238,7 @@ int run_desktop_encode_session(
         }
 
         if (event == METransformHaveOutput) {
-            const HardwareAvcEncoder::Output output = encoder->take_output();
-            ++encoded;
-            total_bytes += output.bytes.size();
-            keyframes += output.keyframe ? 1U : 0U;
-            annex_b_outputs += output.annex_b ? 1U : 0U;
-            const auto output_at = Clock::now();
-            DesktopFrameTiming timing;
-            const auto input = submitted_at.find(output.timestamp);
-            if (input != submitted_at.end()) {
-                timing = input->second.timing;
-                const double latency_ms = std::chrono::duration<double, std::milli>(
-                    Clock::now() - input->second.submitted_at).count();
-                total_latency_ms += latency_ms;
-                maximum_latency_ms = std::max(maximum_latency_ms, latency_ms);
-                if (encoded == 1U) {
-                    first_frame_latency_ms = latency_ms;
-                }
-                if (!use_amf) { converter->release_slot(input->second.converter_slot); }
-                submitted_at.erase(input);
-            }
-            timing.output_us = micros(output_at);
-            timing.empty_polls = empty_polls;
-            timing.poll_wait_us = poll_wait_us;
-            timing.pace_wait_us = pace_wait_us;
-            empty_polls = 0;
-            poll_wait_us = 0;
-            pace_wait_us = 0;
-            if (callbacks.on_frame) {
-                const std::uint64_t timestamp_micros = output.timestamp >= 0
-                    ? stream_timestamp_base + static_cast<std::uint64_t>(output.timestamp / 10)
-                    : stream_timestamp_base;
-                callbacks.on_frame(
-                    output.bytes, output.keyframe, timestamp_micros, timing);
-            }
+            handle_output(encoder->take_output());
             continue;
         }
 
@@ -2742,6 +3280,44 @@ int run_desktop_encode_session(
               << "Bitstream framing: AnnexB=" << annex_b_outputs << '/' << encoded << '\n';
     frames->dump_desktop_trace();
     return encoded > 0U && encoder->low_latency_enabled() ? 0 : 2;
+}
+
+int run_desktop_encode_session(
+    std::chrono::seconds duration,
+    const DesktopStreamCallbacks& callbacks,
+    std::uint16_t requested_output_width,
+    std::uint16_t requested_output_height,
+    std::uint16_t frame_rate,
+    std::string_view capture_display_device,
+    float cursor_size_scale) {
+    // The verified AMD 120 FPS path uses AMF; every other configuration starts
+    // with the standard Media Foundation hardware encoder. The probe only
+    // decides the first attempt, so a failure here still lets the attempt
+    // report the real error and fall back normally.
+    bool prefer_amf = false;
+    if (frame_rate == 120U) {
+        try {
+            ComApartment apartment;
+            MediaFoundationSession media_foundation;
+            prefer_amf = find_capture_target(capture_display_device)
+                             .adapter_description.VendorId == 0x1002U;
+        } catch (const std::exception&) {
+            prefer_amf = false;
+        }
+    }
+    return with_encoder_fallback(
+        [&](EncoderMode mode) {
+            return run_desktop_encode_attempt(
+                duration,
+                callbacks,
+                requested_output_width,
+                requested_output_height,
+                frame_rate,
+                capture_display_device,
+                mode,
+                cursor_size_scale);
+        },
+        prefer_amf);
 }
 
 int run_desktop_encode_benchmark(std::chrono::seconds duration) {
