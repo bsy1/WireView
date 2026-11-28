@@ -28,14 +28,14 @@ Android 包沿用上一公开版 1.1.20 的签名，可以保留数据覆盖安�
 - Android 6.0 及以上。既有复制和扩展已在 vivo Y66（Android 6.0.1）和小米 8（Android 10）上使用2.0.0真机验证；2.0.2新增更新功能使用小米8验证。
 - 一根可传数据的 USB 线；只支持充电的线不能用于投屏。
 - [Microsoft WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。主界面打不开且暂时不能安装 Runtime 时，可试用包内的 `wireview_control_legacy.exe` 原生回退入口，其界面和功能与主控制中心有所不同。
-- 官方完整的 [Android SDK Platform Tools](https://developer.android.google.cn/tools/releases/platform-tools?hl=zh-cn)。
+- 本包已内置完整的 [Android SDK Platform Tools](https://developer.android.google.cn/tools/releases/platform-tools?hl=zh-cn)（`platform-tools` 目录），无需另外下载。如需改用其他版本的 ADB，可设置环境变量 `WIREVIEW_ADB`（也兼容 `ADB`、`ADB_PATH`）指向 `adb.exe` 或 `platform-tools` 目录。
 
 ## 第一次连接
 
 1. 在 Android 上安装并打开 WireView。
 2. 打开设备的开发者选项，启用「USB 调试」。如果尚未开启开发者选项，通常可在「关于手机／平板」中连续点击版本号开启；具体菜单随厂商不同。
 3. 用 USB 数据线连接电脑，解锁设备，在提示中允许这台电脑进行 USB 调试。
-4. 把官方压缩包中的**整个 `platform-tools` 文件夹**放到 Windows 程序根目录，与 `web`、`assets`、`data` 同级。应存在 `platform-tools/adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll`，不要只复制 EXE，也不要多套一层目录。
+4. 本包根目录已内置完整的 `platform-tools` 文件夹，无需再下载。`platform-tools` 内应包含 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll`；不要删掉 DLL，也不要把目录多套一层。若想改用其他版本的 ADB，设置环境变量 `WIREVIEW_ADB` 指向新的 `adb.exe` 或 `platform-tools` 目录即可。
 5. 打开 `WireView 控制中心.exe`，在左侧设备列表中选择目标，等待显示「待投屏」。接收端应保持在前台。
 
 普通复制可以直接开始；使用扩展屏幕前，还需按包内 `安装依赖/Parsec VDD 下载说明.txt` 安装 [Parsec VDD](https://github.com/nomi-san/parsec-vdd)。[驱动下载页面](https://github.com/nomi-san/parsec-vdd/releases)。
@@ -96,7 +96,7 @@ Android 包沿用上一公开版 1.1.20 的签名，可以保留数据覆盖安�
 
 | 结果 | 接下来做什么 |
 | --- | --- |
-| 缺少 DLL 或无法运行 | 重新完整解压官方 Platform Tools，检查文件夹位置 |
+| 缺少 DLL 或无法运行 | 使用包内完整的 `platform-tools` 目录，不要把 `adb.exe` 单独复制出来；也可用 `WIREVIEW_ADB` 指向另一个完整的 platform-tools |
 | 没有设备 | 检查数据线、USB 调试和对应机型的 ADB 驱动；能看到手机文件夹不等于调试连接正常 |
 | `unauthorized` | 解锁 Android，允许此电脑的 USB 调试授权 |
 | `offline` | 解锁并重插，检查是否有其他手机助手占用或使用不同的 ADB |
@@ -116,4 +116,4 @@ Android 包沿用上一公开版 1.1.20 的签名，可以保留数据覆盖安�
 
 60 FPS 为常用档位，120 FPS 仍是实验性编码／发送目标；设备最终显示帧率还取决于硬件和系统。暂不支持音频、Wi-Fi／远程连接、Windows 登录前显示和 HDR／10-bit 桌面。
 
-Windows 程序尚未配置正式代码签名，Android 为关闭调试的 Release 构建，沿用旧版证书以保持覆盖升级。Platform Tools、Parsec 管理工具和驱动安装器不随包分发。WebView2 和 AMD AMF 相关许可材料保存在包内 `licenses/`；AMD 运行库由显卡驱动提供，本包不分发该运行库或 FFmpeg。
+Windows 程序尚未配置正式代码签名，Android 为关闭调试的 Release 构建，沿用旧版证书以保持覆盖升级。本包分发 Google 官方 Android SDK Platform Tools（许可文件见 `platform-tools/NOTICE.txt`），并支持用 `WIREVIEW_ADB` 环境变量替换为其他完整版本；Parsec 管理工具和驱动安装器不随包分发。WebView2 和 AMD AMF 相关许可材料保存在包内 `licenses/`；AMD 运行库由显卡驱动提供，本包不分发该运行库或 FFmpeg。

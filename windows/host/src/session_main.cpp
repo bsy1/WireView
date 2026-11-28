@@ -106,6 +106,24 @@ std::string to_utf8(const std::wstring& value) {
 
 std::filesystem::path find_adb() {
     std::vector<std::filesystem::path> candidates;
+    // An explicit environment variable wins over every implicit location. It
+    // may point at adb.exe itself, at the platform-tools directory that holds
+    // it, or at an SDK/tools root that contains a platform-tools folder. This
+    // keeps portable production layouts usable without copying SDK paths.
+    for (const wchar_t* variable : {L"WIREVIEW_ADB", L"ADB", L"ADB_PATH"}) {
+        const auto value = environment_value(variable);
+        if (!value || value->empty()) {
+            continue;
+        }
+        std::error_code error;
+        const std::filesystem::path configured(*value);
+        if (std::filesystem::is_directory(configured, error)) {
+            candidates.push_back(configured / L"adb.exe");
+            candidates.push_back(configured / L"platform-tools" / L"adb.exe");
+        } else {
+            candidates.push_back(configured);
+        }
+    }
     const auto executable_directory = current_executable().parent_path();
     candidates.push_back(executable_directory / L"adb.exe");
     std::filesystem::path parent = executable_directory;
