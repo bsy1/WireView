@@ -2755,8 +2755,8 @@ int run_desktop_encode_attempt(
     if (duration <= std::chrono::seconds::zero()) {
         throw std::invalid_argument("encode duration must be positive");
     }
-    if (frame_rate != 60U && frame_rate != 120U) {
-        throw std::invalid_argument("desktop encoder frame rate must be 60 or 120");
+    if (frame_rate != 30U && frame_rate != 60U && frame_rate != 120U) {
+        throw std::invalid_argument("desktop encoder frame rate must be 30, 60 or 120");
     }
     if (mode == EncoderMode::amf_gpu && frame_rate != 120U) {
         throw EncoderFailure("AMD AMF is only enabled for 120 FPS sessions");

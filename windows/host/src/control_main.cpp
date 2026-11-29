@@ -1339,6 +1339,8 @@ void restore_stream_settings() {
             SendMessageW(g_state.frame_rate_selector, CB_SETCURSEL, 1U, 0);
         } else if (line == "frame_rate=60") {
             SendMessageW(g_state.frame_rate_selector, CB_SETCURSEL, 0U, 0);
+        } else if (line == "frame_rate=30") {
+            SendMessageW(g_state.frame_rate_selector, CB_SETCURSEL, 2U, 0);
         } else if (line.rfind("vdd_mode=", 0U) == 0U) {
             const std::string value = line.substr(9U);
             if (!value.empty() && value.size() <= 32U) {
@@ -3451,7 +3453,7 @@ std::optional<StreamSettings> selected_stream_settings() {
     StreamSettings settings;
     const LRESULT frame_rate_index = SendMessageW(
         g_state.frame_rate_selector, CB_GETCURSEL, 0U, 0);
-    settings.frame_rate = frame_rate_index == 1 ? 120U : 60U;
+    settings.frame_rate = frame_rate_index == 1 ? 120U : frame_rate_index == 2 ? 30U : 60U;
     const auto resolution = parse_resolution(selector_text(g_state.resolution_selector));
     if (!resolution) {
         set_status(L"请选择有效的投屏分辨率。 ");
@@ -5549,9 +5551,10 @@ void publish_web_state() {
         return;
     }
     const DisplayChoice* selected_display = selected_display_choice();
-    const std::wstring frame_rate = combo_selected_index(g_state.frame_rate_selector) == 1
+    const LRESULT frame_rate_index = combo_selected_index(g_state.frame_rate_selector);
+    const std::wstring frame_rate = frame_rate_index == 1
         ? L"120 FPS（实验）"
-        : L"60 FPS";
+        : frame_rate_index == 2 ? L"30 FPS" : L"60 FPS";
     const bool running = (g_state.shell_process != nullptr && !g_state.preview_active &&
         !g_state.profile_probe_active) || g_state.foreground_resume_waiting;
     const bool selection_locked = device_selection_locked() || g_state.foreground_resume_waiting;
@@ -5855,8 +5858,10 @@ void handle_web_message(std::wstring_view message) {
             if (size == L"auto" || wireview::host::preference_resolution(size)) {
                 g_state.display_preferences.copy_resolution = size; save_mode_preferences();
             }
-        } else if ((message == L"select-copy-fps|60" || message == L"select-copy-fps|120") && !device_selection_locked()) {
-            g_state.display_preferences.copy_frame_rate = message.ends_with(L"120") ? 120U : 60U;
+        } else if ((message == L"select-copy-fps|30" || message == L"select-copy-fps|60" ||
+                    message == L"select-copy-fps|120") && !device_selection_locked()) {
+            g_state.display_preferences.copy_frame_rate = message.ends_with(L"120") ? 120U
+                : message.ends_with(L"30") ? 30U : 60U;
             save_mode_preferences();
         } else if (parse_web_selector_index(message, L"select-display|", g_state.display_selector, index)) {
             SendMessageW(g_state.display_selector, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
@@ -5871,9 +5876,11 @@ void handle_web_message(std::wstring_view message) {
             SendMessageW(g_state.vdd_mode_selector, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
             (void)apply_selected_mode_to_parsec_vdd();
             update_recommendation();
-        } else if (message == L"select-fps|60" || message == L"select-fps|120") {
-            SendMessageW(g_state.frame_rate_selector, CB_SETCURSEL,
-                message.ends_with(L"120") ? 1U : 0U, 0);
+        } else if (message == L"select-fps|60" || message == L"select-fps|120" ||
+                   message == L"select-fps|30") {
+            const LRESULT selector_index = message.ends_with(L"120") ? 1U
+                : message.ends_with(L"30") ? 2U : 0U;
+            SendMessageW(g_state.frame_rate_selector, CB_SETCURSEL, selector_index, 0);
             update_recommendation();
         } else {
             return;
@@ -6471,6 +6478,9 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
             SendMessageW(
                 g_state.frame_rate_selector, CB_ADDSTRING, 0U,
                 reinterpret_cast<LPARAM>(L"120（实验）"));
+            SendMessageW(
+                g_state.frame_rate_selector, CB_ADDSTRING, 0U,
+                reinterpret_cast<LPARAM>(L"30 FPS"));
             SendMessageW(g_state.frame_rate_selector, CB_SETCURSEL, 0U, 0);
             CreateWindowW(
                 L"BUTTON", L"刷新设备",

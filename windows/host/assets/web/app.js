@@ -282,7 +282,7 @@
     const disabled = locked ? 'disabled' : '';
     const settings = (label, key, options) => `<label><span>${label}</span>
       <select data-select="${key}" ${disabled}>${options}</select></label>`;
-    const fpsOptions = selected => ['60', '120'].map(value => `<option value="${value}" ${value === String(selected) ? 'selected' : ''}>
+    const fpsOptions = selected => ['30', '60', '120'].map(value => `<option value="${value}" ${value === String(selected) ? 'selected' : ''}>
       ${value} FPS${value === '120' ? '（实验）' : ''}</option>`).join('');
     const copySources = (state.copySource ? '' : '<option value="" disabled selected>请选择复制来源</option>')
       + state.copySources.map(source => `<option value="${escape(source.id)}" ${source.id === state.copySource ? 'selected' : ''}>${escape(source.label)}</option>`).join('');
@@ -319,7 +319,7 @@
             <div class="dashboard-fields">
               ${settings('桌面分辨率', 'resolution', optionList(state.resolutions.map(label => label
                 .replace(/（使用\s*\d+\s*次）/g, '').replace(/（自定义槽\s*\d+）/g, '（自定义）')), state.selectedResolution))}
-              ${settings('发送帧率', 'fps', fpsOptions(state.frameRate.startsWith('120') ? '120' : '60'))}
+              ${settings('发送帧率', 'fps', fpsOptions(String(state.frameRate || '').match(/^\d+/)?.[0] || '60'))}
             </div>
             <div class="dashboard-tools">${preview('extend')}<button type="button" data-command="custom-resolution" ${disabled}>自定义分辨率</button></div>
           </section>

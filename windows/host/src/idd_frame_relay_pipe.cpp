@@ -186,7 +186,7 @@ void accept_pipe_client(HANDLE pipe) {
 void validate_stream_description(const wireview::idd_relay::StreamDescription& stream) {
     if (stream.width == 0U || stream.height == 0U ||
         (stream.width % 2U) != 0U || (stream.height % 2U) != 0U ||
-        (stream.frame_rate != 60U && stream.frame_rate != 120U) ||
+        (stream.frame_rate != 30U && stream.frame_rate != 60U && stream.frame_rate != 120U) ||
         stream.slot_count != wireview::idd_relay::kSlotCount || stream.dxgi_format == 0U) {
         throw std::runtime_error("Idd relay stream description is outside WireView limits");
     }

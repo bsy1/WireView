@@ -1550,8 +1550,8 @@ int run_development_desktop_stream_server(
     if (stream_duration <= std::chrono::seconds::zero()) {
         throw std::invalid_argument("desktop stream duration must be positive");
     }
-    if (frame_rate != 60U && frame_rate != 120U) {
-        throw std::invalid_argument("desktop stream frame rate must be 60 or 120");
+    if (frame_rate != 30U && frame_rate != 60U && frame_rate != 120U) {
+        throw std::invalid_argument("desktop stream frame rate must be 30, 60 or 120");
     }
     DevelopmentStatusPublisher status(status_file);
     status.configure(
@@ -1596,8 +1596,8 @@ int run_winusb_desktop_stream_session(
     if (stream_duration <= std::chrono::seconds::zero()) {
         throw std::invalid_argument("WinUSB desktop stream duration must be positive");
     }
-    if (frame_rate != 60U && frame_rate != 120U) {
-        throw std::invalid_argument("WinUSB desktop stream frame rate must be 60 or 120");
+    if (frame_rate != 30U && frame_rate != 60U && frame_rate != 120U) {
+        throw std::invalid_argument("WinUSB desktop stream frame rate must be 30, 60 or 120");
     }
 
     DevelopmentStatusPublisher status(status_file);
@@ -1651,8 +1651,8 @@ int run_development_reconnecting_desktop_stream_server(
     if (total_duration <= std::chrono::seconds::zero()) {
         throw std::invalid_argument("reconnecting desktop stream duration must be positive");
     }
-    if (frame_rate != 60U && frame_rate != 120U) {
-        throw std::invalid_argument("reconnecting desktop stream frame rate must be 60 or 120");
+    if (frame_rate != 30U && frame_rate != 60U && frame_rate != 120U) {
+        throw std::invalid_argument("reconnecting desktop stream frame rate must be 30, 60 or 120");
     }
 
     DevelopmentStatusPublisher status(status_file);

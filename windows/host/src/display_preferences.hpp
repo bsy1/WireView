@@ -50,8 +50,8 @@ inline DisplayPreferences load_display_preferences(const std::filesystem::path& 
         if (key == L"copy_source") { result.copy_source = value; }
         else if (key == L"copy_resolution" && (value == L"auto" || preference_resolution(value))) {
             result.copy_resolution = value;
-        } else if (key == L"copy_frame_rate" && (value == L"60" || value == L"120")) {
-            result.copy_frame_rate = value == L"120" ? 120U : 60U;
+        } else if (key == L"copy_frame_rate" && (value == L"30" || value == L"60" || value == L"120")) {
+            result.copy_frame_rate = value == L"120" ? 120U : value == L"30" ? 30U : 60U;
         } else if (key.starts_with(L"use.") && preference_resolution(key.substr(4U)) &&
             !value.empty() && value.find_first_not_of(L"0123456789") == std::wstring::npos) {
             try { result.resolution_uses[key.substr(4U)] = std::stoull(value); }

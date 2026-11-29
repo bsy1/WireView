@@ -114,6 +114,6 @@ Android 包沿用上一公开版 1.1.20 的签名，可以保留数据覆盖安�
 
 ## 当前范围和第三方材料
 
-60 FPS 为常用档位，120 FPS 仍是实验性编码／发送目标；设备最终显示帧率还取决于硬件和系统。暂不支持音频、Wi-Fi／远程连接、Windows 登录前显示和 HDR／10-bit 桌面。
+30 FPS 为低负载档位，60 FPS 为常用档位，120 FPS 仍是实验性编码／发送目标；设备最终显示帧率还取决于硬件和系统。暂不支持音频、Wi-Fi／远程连接、Windows 登录前显示和 HDR／10-bit 桌面。
 
 Windows 程序尚未配置正式代码签名，Android 为关闭调试的 Release 构建，沿用旧版证书以保持覆盖升级。本包分发 Google 官方 Android SDK Platform Tools（许可文件见 `platform-tools/NOTICE.txt`），并支持用 `WIREVIEW_ADB` 环境变量替换为其他完整版本；Parsec 管理工具和驱动安装器不随包分发。WebView2 和 AMD AMF 相关许可材料保存在包内 `licenses/`；AMD 运行库由显卡驱动提供，本包不分发该运行库或 FFmpeg。

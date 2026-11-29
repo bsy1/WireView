@@ -225,8 +225,8 @@ int main(int argument_count, char** arguments) {
                 if (option == "--frame-rate" && index + 1 < argument_count &&
                     frame_rate == 60U) {
                     const unsigned long parsed = std::stoul(arguments[++index]);
-                    if (parsed != 60UL && parsed != 120UL) {
-                        throw std::invalid_argument("device preview frame rate must be 60 or 120");
+                    if (parsed != 30UL && parsed != 60UL && parsed != 120UL) {
+                        throw std::invalid_argument("device preview frame rate must be 30, 60 or 120");
                     }
                     frame_rate = static_cast<std::uint16_t>(parsed);
                     continue;
@@ -236,7 +236,7 @@ int main(int argument_count, char** arguments) {
                     continue;
                 }
                 throw std::invalid_argument(
-                    "--device-preview options are --size WIDTHxHEIGHT, --frame-rate 60|120, and --status-file PATH");
+                    "--device-preview options are --size WIDTHxHEIGHT, --frame-rate 30|60|120, and --status-file PATH");
             }
             return wireview::host::run_device_preview_server(
                 tcp_port,
@@ -291,8 +291,8 @@ int main(int argument_count, char** arguments) {
                 if (option == "--frame-rate" && index + 1 < argument_count &&
                     frame_rate == 60U) {
                     const unsigned long parsed = std::stoul(arguments[++index]);
-                    if (parsed != 60UL && parsed != 120UL) {
-                        throw std::invalid_argument("desktop stream frame rate must be 60 or 120");
+                    if (parsed != 30UL && parsed != 60UL && parsed != 120UL) {
+                        throw std::invalid_argument("desktop stream frame rate must be 30, 60 or 120");
                     }
                     frame_rate = static_cast<std::uint16_t>(parsed);
                     continue;
@@ -338,7 +338,7 @@ int main(int argument_count, char** arguments) {
                 }
                 throw std::invalid_argument(
                     "--stream-desktop options are --input-log-only, --size WIDTHxHEIGHT, "
-                    "--frame-rate 60|120, --display \\\\.\\DISPLAYn, --parsec-vdd, "
+                    "--frame-rate 30|60|120, --display \\\\.\\DISPLAYn, --parsec-vdd, "
                     "--status-file PATH, --reconnect-count N, --cursor-size-percent 50..300, and --transport adb|winusb");
             }
             const int seconds = std::stoi(arguments[2]);
@@ -407,9 +407,9 @@ int main(int argument_count, char** arguments) {
                 if (option == "--frame-rate" && index + 1 < argument_count &&
                     frame_rate == 60U) {
                     const unsigned long parsed = std::stoul(arguments[++index]);
-                    if (parsed != 60UL && parsed != 120UL) {
+                    if (parsed != 30UL && parsed != 60UL && parsed != 120UL) {
                         throw std::invalid_argument(
-                            "reconnect desktop frame rate must be 60 or 120");
+                            "reconnect desktop frame rate must be 30, 60 or 120");
                     }
                     frame_rate = static_cast<std::uint16_t>(parsed);
                     continue;
@@ -433,7 +433,7 @@ int main(int argument_count, char** arguments) {
                 }
                 throw std::invalid_argument(
                     "--reconnect-desktop options are --size WIDTHxHEIGHT, "
-                    "--frame-rate 60|120, --display \\\\.\\DISPLAYn, and --status-file PATH");
+                    "--frame-rate 30|60|120, --display \\\\.\\DISPLAYn, and --status-file PATH");
             }
             return wireview::host::run_development_reconnecting_desktop_stream_server(
                 wireview::host::kDevelopmentPort,
@@ -458,8 +458,8 @@ int main(int argument_count, char** arguments) {
         if (argument_count != 1) {
             std::cerr << "Usage: wireview_host [--listen|--loopback|--listen-idd-relay|--probe-video|--list-displays|--probe-parsec-vdd|--remove-parsec-vdd-index <index>|"
                          "--capture-benchmark <seconds>|--encode-benchmark <seconds>|"
-                         "--stream-desktop <seconds> [--input-log-only] [--size WIDTHxHEIGHT] [--frame-rate 60|120] [--display \\\\.\\DISPLAYn|--parsec-vdd] [--status-file PATH] [--reconnect-count N] [--transport adb|winusb]|"
-                         "--reconnect-desktop <seconds> [--size WIDTHxHEIGHT] [--frame-rate 60|120] [--display \\\\.\\DISPLAYn] [--status-file PATH]|"
+                         "--stream-desktop <seconds> [--input-log-only] [--size WIDTHxHEIGHT] [--frame-rate 30|60|120] [--display \\\\.\\DISPLAYn|--parsec-vdd] [--status-file PATH] [--reconnect-count N] [--transport adb|winusb]|"
+                         "--reconnect-desktop <seconds> [--size WIDTHxHEIGHT] [--frame-rate 30|60|120] [--display \\\\.\\DISPLAYn] [--status-file PATH]|"
                          "--stream <annex-b.h264>]\n";
             return 64;
         }
